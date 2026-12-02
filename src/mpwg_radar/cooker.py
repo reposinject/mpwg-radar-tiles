@@ -290,7 +290,10 @@ def cook(
             modes=cfg.modes,
             product_id=product.id,
             include_manifest=False,
-            include_latest=promoted_any,
+            # 45.11/ops: public composite no longer writes clean/latest/
+            # (CopyObject or PUT). The live app reads stamped frame ids only.
+            # RALA and rala-review latest aliases are unchanged.
+            include_latest=promoted_any and product.id != "composite",
             # Promoted RALA frames already PUT the frame tiles. Copy those
             # bytes onto latest/ server-side instead of uploading them twice.
             copy_latest=(product.id == "rala" and promoted_any),

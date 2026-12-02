@@ -81,12 +81,19 @@ def classify_radar_files(
     frame_id: str,
     modes: Sequence[str],
     product_id: str = DEFAULT_PRODUCT_ID,
+    tile_prefix: Optional[str] = None,
 ) -> Tuple[Dict[str, List[Tuple[Path, str]]], int]:
-    """Split radar_root into upload groups for this cook; count skipped files.
+    """Split this cook's uploadable files into groups; count skipped files.
 
     Groups (upload order): frame → root (colorbar) → latest → manifest.
     Historical retained frames and *other products* are skipped so they
     are not re-uploaded (composite production stays put during a RALA cook).
+
+    Only the paths that can be uploaded are inspected (manifest, colorbar,
+    and ``{prefix}/{mode}/{frame_id|latest}/``); the retained history under
+    radar_root is never walked. Every candidate still goes through
+    ``_upload_group`` so the selection rules are unchanged. ``skipped``
+    counts only candidates that rule rejected, not historical files.
     """
     mode_set = {m.strip().lower() for m in modes if m.strip()}
     groups: Dict[str, List[Tuple[Path, str]]] = {
@@ -96,14 +103,45 @@ def classify_radar_files(
         "manifest": [],
     }
     skipped = 0
-    for path in _iter_files(local_root):
+    for path in _candidate_files(
+        local_root, frame_id, mode_set, product_id, tile_prefix=tile_prefix
+    ):
         rel = path.relative_to(local_root).as_posix()
-        bucket = _upload_group(rel, frame_id, mode_set, product_id)
+        bucket = _upload_group(
+            rel, frame_id, mode_set, product_id, tile_prefix=tile_prefix
+        )
         if bucket is None:
             skipped += 1
             continue
         groups[bucket].append((path, rel))
     return groups, skipped
+
+
+def _candidate_files(
+    local_root: Path,
+    frame_id: str,
+    modes: set[str],
+    product_id: str = DEFAULT_PRODUCT_ID,
+    tile_prefix: Optional[str] = None,
+) -> List[Path]:
+    """Files this cook could upload, sorted like the old full-tree walk."""
+    if not local_root.exists():
+        return []
+    spec = get_product(product_id)
+    prefix = (
+        spec.tile_prefix if tile_prefix is None else tile_prefix
+    ).strip("/")
+    base = local_root / prefix if prefix else local_root
+    singles = [local_root / "manifest.json"]
+    if prefix:
+        singles.append(base / "colorbar.png")
+    else:
+        singles.extend(local_root / name for name in sorted(ROOT_FILES))
+    found = {path for path in singles if path.is_file()}
+    for mode in modes:
+        for slot in (frame_id, "latest"):
+            found.update(_iter_files(base / mode / slot))
+    return sorted(found)
 
 
 def _other_product_prefixes(product_id: str) -> set[str]:
@@ -123,11 +161,14 @@ def _upload_group(
     frame_id: str,
     modes: set[str],
     product_id: str = DEFAULT_PRODUCT_ID,
+    tile_prefix: Optional[str] = None,
 ) -> Optional[str]:
     if rel == "manifest.json":
         return "manifest"
     spec = get_product(product_id)
-    prefix = (spec.tile_prefix or "").strip("/")
+    prefix = (
+        spec.tile_prefix if tile_prefix is None else tile_prefix
+    ).strip("/")
     other = _other_product_prefixes(product_id)
     first = rel.split("/", 1)[0]
     if first in other:
@@ -214,6 +255,7 @@ class R2Publisher:
         include_manifest: bool = True,
         include_latest: bool = True,
         copy_latest: bool = False,
+        tile_prefix: Optional[str] = None,
     ) -> UploadStats:
         """Upload this cook's new frame + latest pointers + manifest.
 
@@ -234,8 +276,21 @@ class R2Publisher:
         PUT because its metadata differs. RALA uses this so a 2-minute scan
         is not stuck behind a second full PUT of the same tiles.
         """
+        classify_t0 = time.monotonic()
         groups, skipped = classify_radar_files(
-            local_root, frame_id, modes, product_id=product_id
+            local_root,
+            frame_id,
+            modes,
+            product_id=product_id,
+            tile_prefix=tile_prefix,
+        )
+        log.info(
+            "stage=classify product=%s frame_id=%s files=%d skipped=%d elapsed_s=%.2f",
+            product_id,
+            frame_id,
+            sum(len(items) for items in groups.values()),
+            skipped,
+            time.monotonic() - classify_t0,
         )
         if not include_latest:
             skipped += len(groups["latest"])

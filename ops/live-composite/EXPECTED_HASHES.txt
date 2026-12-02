@@ -1,0 +1,5 @@
+PKG_SHA256=ab9e133d7a7cceb032ded7a78e479934540a2e0fcf70c85c9f558f7035f5b0cd
+CONTENT_SHA256=d7ce9c78f80d65b68979e76c5388a9e63cfdddbfccd61e01b6993e95fc2c1583
+COOKER_PY_SHA256=7ba0677fc4120acc41363691c016fc7f776bb5df26b8ed697e7d5276e0c4eb36
+NOV07_TARBALL_SHA256=bd6b573195c9e1cffa208cd02884a93254812c47c4ec3b87bc2a05a34cc54be9
+NOTE=nov07 snapshot differs only in cooker.py (reclaim/deletion-disabled patch) and missing config.py; box runtime install is authoritative.

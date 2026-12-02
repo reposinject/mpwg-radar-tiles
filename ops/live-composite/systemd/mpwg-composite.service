@@ -1,0 +1,27 @@
+[Unit]
+Description=MPWG composite publisher (PUBLIC writer since 2026-11-10; prefix set by state/public_mode)
+After=network-online.target
+Wants=network-online.target
+# Do not order against or modify mpwg-l2-cooker.service
+
+[Service]
+Type=simple
+User=mpwg
+Group=mpwg
+WorkingDirectory=/workspace/mpwg-composite
+ExecStart=/workspace/mpwg-composite/bin/mpwg-composite-launch.sh run
+Restart=always
+RestartSec=15
+Nice=10
+CPUQuota=50%
+MemoryMax=2G
+# journald handles logging; also launcher writes files under logs/
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mpwg-composite
+# Single-writer flock is inside the launcher
+Environment=AWS_DEFAULT_REGION=us-east-1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=multi-user.target

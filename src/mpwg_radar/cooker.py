@@ -18,10 +18,11 @@ import numpy as np
 
 from mpwg_radar.config import CookerConfig, load_config
 from mpwg_radar.geo import CONUS_MAX_ZOOM, CONUS_MIN_ZOOM, count_tiles, tiles_by_zoom
-from mpwg_radar.grib import ReflectivityFrame, decode_grib2, frame_id_for
+from mpwg_radar.grib import GribInputError, ReflectivityFrame, decode_grib2, frame_id_for
 from mpwg_radar.ingest import (
     IngestError,
     MrmsScan,
+    TruncatedMrmsError,
     download_latest_mrms,
     download_ncep_latest,
     download_s3_key,
@@ -173,11 +174,27 @@ def cook(
         product.apply_dbz_floor,
     )
 
-    frame = (
-        loaded_frame
-        if loaded_frame is not None
-        else _load_frame(cfg, source=source, grib_path=grib_path)
-    )
+    try:
+        frame = (
+            loaded_frame
+            if loaded_frame is not None
+            else _load_frame(cfg, source=source, grib_path=grib_path)
+        )
+    except (TruncatedMrmsError, GribInputError, EOFError) as exc:
+        # Truncated/corrupt input should not take the publisher down.
+        # The previous complete frame stays published; the next cook retries.
+        log.warning(
+            "truncated or corrupt MRMS input (%s); skipped this cook, previous frame kept",
+            exc,
+        )
+        return {
+            "skipped": "truncated_input",
+            "error": str(exc),
+            "product_id": cfg.product_id,
+            "uploaded": 0,
+            "upload_skipped": 0,
+            "upload_duration_seconds": 0.0,
+        }
     fetched_at = _now()
     source_age = (fetched_at - frame.valid_time.astimezone(timezone.utc)).total_seconds()
     log.info(

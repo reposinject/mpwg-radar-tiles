@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from mpwg_radar.grib import decode_grib2, mask_fill
+from mpwg_radar.grib import GribInputError, decode_grib2, mask_fill
 from mpwg_radar.geo import BBox
 
 
@@ -181,3 +181,31 @@ def test_decode_png_grib_classifies_sentinels(tmp_path: Path):
     assert frame.category[2, 2] == CAT_VALID
     assert abs(float(frame.dbz[2, 2]) - 5.0) < 0.15
     assert np.isnan(frame.dbz[0, 0]) and np.isnan(frame.dbz[1, 1])
+
+
+def test_truncated_gzip_raises_grib_input_error(tmp_path: Path):
+    import gzip
+
+    complete = gzip.compress(build_png_grib2(
+        np.zeros((4, 4), dtype=np.float32), lat_first=31.0, lon_first=-98.0
+    ))
+    path = tmp_path / "trunc.grib2.gz"
+    path.write_bytes(complete[:-25])
+    try:
+        decode_grib2(path)
+    except GribInputError as exc:
+        assert "truncated" in str(exc).lower() or "corrupt" in str(exc).lower()
+    else:
+        raise AssertionError("expected GribInputError")
+
+
+def test_complete_gzip_grib_still_decodes(tmp_path: Path):
+    import gzip
+
+    blob = build_png_grib2(
+        np.zeros((4, 4), dtype=np.float32), lat_first=31.0, lon_first=-98.0
+    )
+    path = tmp_path / "ok.grib2.gz"
+    path.write_bytes(gzip.compress(blob))
+    frame = decode_grib2(path)
+    assert frame.dbz.shape == (4, 4)

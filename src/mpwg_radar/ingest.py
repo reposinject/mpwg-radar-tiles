@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gzip
 import logging
 import re
 import xml.etree.ElementTree as ET
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,10 +24,88 @@ class IngestError(RuntimeError):
     pass
 
 
+class TruncatedMrmsError(IngestError):
+    """The downloaded MRMS object is truncated or not a complete GRIB2 gzip."""
+
+
+_MIN_MRMS_BYTES = 1000
+
+
+def validate_mrms_payload(payload: bytes, *, source: str = "MRMS") -> None:
+    """Reject truncated or corrupt GRIB2 / gzip payloads before they are saved.
+
+    A complete gzip must fully decompress and contain a GRIB2 message. A
+    bare GRIB2 payload is also accepted. Short or mid-stream files raise
+    TruncatedMrmsError so the caller can re-download or skip.
+    """
+    if len(payload) < _MIN_MRMS_BYTES:
+        raise TruncatedMrmsError(f"{source} response too small ({len(payload)} bytes)")
+    raw: bytes
+    if len(payload) >= 2 and payload[0] == 0x1F and payload[1] == 0x8B:
+        try:
+            raw = gzip.decompress(payload)
+        except (EOFError, gzip.BadGzipFile, OSError, zlib.error) as exc:
+            raise TruncatedMrmsError(
+                f"{source} gzip is truncated or corrupt ({exc})"
+            ) from exc
+    elif payload.startswith(b"GRIB"):
+        raw = payload
+    else:
+        raise TruncatedMrmsError(f"{source} is not a GRIB2 or gzipped GRIB2 file")
+    if not raw.startswith(b"GRIB"):
+        raise TruncatedMrmsError(f"{source} gzip did not contain a GRIB2 message")
+
+
 def _request(url: str, timeout: int, user_agent: str) -> bytes:
     req = Request(url, headers={"User-Agent": user_agent, "Accept": "*/*"})
     with urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+        payload = resp.read()
+        length = resp.headers.get("Content-Length")
+        if length:
+            try:
+                expected = int(length)
+            except ValueError:
+                expected = 0
+            if expected > 0 and len(payload) < expected:
+                raise TruncatedMrmsError(
+                    f"short read: got {len(payload)} bytes, Content-Length {expected}"
+                )
+        return payload
+
+
+def _download_validated(
+    url: str,
+    dest: Path,
+    timeout: int,
+    user_agent: str,
+    *,
+    source: str,
+    attempts: int = 2,
+) -> Path:
+    """GET url, validate the payload, write dest. Re-download once on truncations."""
+    last: Optional[Exception] = None
+    for attempt in range(1, attempts + 1):
+        try:
+            payload = _request(url, timeout, user_agent)
+            validate_mrms_payload(payload, source=source)
+            dest.write_bytes(payload)
+            log.info("Saved %s (%d bytes)", dest, dest.stat().st_size)
+            return dest
+        except TruncatedMrmsError as exc:
+            last = exc
+            log.warning(
+                "MRMS input truncated or corrupt (%s) attempt=%d/%d",
+                exc,
+                attempt,
+                attempts,
+            )
+            if dest.exists():
+                dest.unlink()
+            if attempt < attempts:
+                log.info("Re-downloading once from %s", url)
+    raise TruncatedMrmsError(
+        f"MRMS input still truncated or corrupt after {attempts} downloads: {last}"
+    ) from last
 
 
 def download_latest_mrms(cfg: CookerConfig, dest_dir: Path) -> Path:
@@ -50,13 +130,14 @@ def download_latest_mrms(cfg: CookerConfig, dest_dir: Path) -> Path:
 def _download_ncep(cfg: CookerConfig, dest_dir: Path) -> Path:
     url = cfg.mrms_latest_url
     log.info("Downloading MRMS %s latest from NCEP %s", cfg.product_id, url)
-    payload = _request(url, cfg.mrms_timeout_seconds, cfg.user_agent)
-    if len(payload) < 1000:
-        raise IngestError(f"NCEP response too small ({len(payload)} bytes)")
     dest = dest_dir / f"MRMS_{cfg.product.mrms_name}.latest.grib2.gz"
-    dest.write_bytes(payload)
-    log.info("Saved %s (%d bytes)", dest, dest.stat().st_size)
-    return dest
+    return _download_validated(
+        url,
+        dest,
+        cfg.mrms_timeout_seconds,
+        cfg.user_agent,
+        source="NCEP",
+    )
 
 
 @dataclass(frozen=True)
@@ -77,11 +158,14 @@ def download_s3_key(cfg: CookerConfig, key: str, dest_dir: Path) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     url = f"https://{cfg.mrms_s3_bucket}.s3.amazonaws.com/{key}"
     log.info("Downloading MRMS from AWS Open Data %s", url)
-    payload = _request(url, cfg.mrms_timeout_seconds, cfg.user_agent)
     dest = dest_dir / Path(key).name
-    dest.write_bytes(payload)
-    log.info("Saved %s (%d bytes)", dest, dest.stat().st_size)
-    return dest
+    return _download_validated(
+        url,
+        dest,
+        cfg.mrms_timeout_seconds,
+        cfg.user_agent,
+        source="S3",
+    )
 
 
 def list_recent_s3_scans(

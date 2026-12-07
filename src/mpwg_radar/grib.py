@@ -112,23 +112,36 @@ class ReflectivityFrame:
         )
 
 
+class GribInputError(ValueError):
+    """The file is truncated or is not a complete GRIB2 / gzipped GRIB2."""
+
+
 def frame_id_for(valid_time: datetime) -> str:
     """UTC frame id. Same string the cooker uses for tile directories."""
     return valid_time.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+def _decompress_gzip(raw: bytes, path: Union[str, Path]) -> bytes:
+    try:
+        return gzip.decompress(raw)
+    except (EOFError, gzip.BadGzipFile, OSError) as exc:
+        raise GribInputError(
+            f"{path} gzip is truncated or corrupt ({exc})"
+        ) from exc
+
+
 def _read_path(path: Union[str, Path]) -> bytes:
     raw = Path(path).read_bytes()
     if len(raw) >= 2 and raw[0] == 0x1F and raw[1] == 0x8B:
-        return gzip.decompress(raw)
+        return _decompress_gzip(raw, path)
     if raw.startswith(b"GRIB"):
         return raw
     # Some servers wrap already-compressed GRIB in an extra gzip.
     try:
-        unzipped = gzip.decompress(raw)
+        unzipped = _decompress_gzip(raw, path)
         if unzipped.startswith(b"GRIB"):
             return unzipped
-    except OSError:
+    except GribInputError:
         pass
     raise ValueError(f"{path} is not a GRIB2 or gzipped GRIB2 file")
 
